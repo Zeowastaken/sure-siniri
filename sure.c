@@ -14,6 +14,7 @@
 #include <sddl.h>                                               // Erişim izinlerini metin olarak yazabilmek için
 #include <bcrypt.h>                                             // Kodu şifreleyerek saklamak için
 #include <shellapi.h>                                           // Yönetici izni penceresini açmak için
+#include <tlhelp32.h>                                           // Çalışan programları listelemek için
 #include <shlobj.h>                                             // "Program Files" klasörünün yerini bulmak için
 #include <stdio.h>                                              // Metin biçimlendirme (swprintf)
 #include <wchar.h>                                              // Türkçe karakter destekli geniş metin fonksiyonları
@@ -199,26 +200,19 @@ static void canli_yaz(void)                                     // CANLI YAZ: g�
     dw_yaz(g_canli, L"Kapali", g_kapali);                       // Sınır devre dışı mı bilgisi
 }
 
+/* Servis kapanış haberini bilerek istemez: haberi alıp dursaydı, Hızlı Başlatma açık
+   olan bilgisayarlarda sonraki açılışta yeniden başlamazdı. Süre zaten 10 sn'de bir kaydedilir. */
 static void durum_bildir(DWORD d)                               // DURUM BİLDİR: Windows'a servisin çalıştığını/durduğunu söyler
 {
-    SERVICE_STATUS s = { SERVICE_WIN32_OWN_PROCESS, d,          // Servis türü ve yeni durumu
-        d == SERVICE_RUNNING ? SERVICE_ACCEPT_SHUTDOWN : 0, 0, 0, 0, 0 };  // Sadece bilgisayar kapanış haberini kabul eder, "durdur" isteğini etmez
+    SERVICE_STATUS s = { SERVICE_WIN32_OWN_PROCESS, d, 0, 0, 0, 0, 0 };  // Servis türü ve yeni durumu; hiçbir "dur" isteğini kabul etmez
     SetServiceStatus(g_ssh, &s);                                // Durumu Windows'a iletir
 }
 
 static DWORD WINAPI denetim(DWORD c, DWORD t, void *d, void *x)  // DENETİM: Windows'tan servise gelen haberleri karşılar
 {
     (void)t; (void)d; (void)x;                                  // Kullanılmayan değerler (derleyici uyarısını önler)
-    if (c == SERVICE_CONTROL_SHUTDOWN) {                        // Bilgisayar kapanıyorsa
-        EnterCriticalSection(&g_cs);                            // Kilidi alır
-        kaydet(TRUE);                                           // Süreyi hemen diske yazar
-        LeaveCriticalSection(&g_cs);                            // Kilidi bırakır
-        SetEvent(g_dur);                                        // Ana döngüye "dur" der
-        return NO_ERROR;                                        // Haberin işlendiğini bildirir
-    }
     return c == SERVICE_CONTROL_INTERROGATE ? NO_ERROR : ERROR_CALL_NOT_IMPLEMENTED;  // Durum sorusuna olumlu yanıt verir, diğerlerini desteklemez
 }
-
 static BOOL kapat_bilgisayari(void)                             // BİLGİSAYARI KAPAT: süre bitince çağrılır
 {
     HANDLE t;                                                   // Yetki tutamacı
@@ -471,6 +465,7 @@ static LRESULT CALLBACK pencere(HWND w, UINT m, WPARAM a, LPARAM b)  // PENCERE:
         DrawTextW(dc, g_metin, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);  // Süreyi ortalayarak yazar
         EndPaint(w, &ps);                                       // Çizimi bitirir
         return 0; }                                             // Çizim tamam
+    case WM_APP: DestroyWindow(w); return 0;                    // Yeni gösterge açıldıysa yerini ona bırakır
     case WM_CLOSE: return 0;                                    // Kapatma isteğini yok sayar
     case WM_DESTROY: PostQuitMessage(0); return 0;              // Pencere yok edildiyse program biter
     }
@@ -480,8 +475,12 @@ static LRESULT CALLBACK pencere(HWND w, UINT m, WPARAM a, LPARAM b)  // PENCERE:
 static int gosterge(void)                                       // GÖSTERGE: sol üstteki küçük pencereyi oluşturur
 {
     HINSTANCE h = GetModuleHandleW(NULL);                       // Programın tutamacı
-    CreateMutexW(NULL, FALSE, L"Local\\SureSiniriGosterge");    // Aynı anda tek gösterge olması için işaret koyar
-    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;       // Zaten bir gösterge varsa çıkar
+    HANDLE mx = CreateMutexW(NULL, TRUE, L"Local\\SureSiniriGosterge");  // Aynı anda tek gösterge olması için işaret koyar
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {               // Eski bir gösterge hâlâ açıksa
+        HWND e = FindWindowW(L"SureSiniriGosterge", NULL);      // Onun penceresini bulur
+        if (e) PostMessageW(e, WM_APP, 0, 0);                   // Yerini bırakmasını ister
+        if (WaitForSingleObject(mx, 3000) == WAIT_TIMEOUT) return 0;  // 3 saniyede bırakmazsa bu kopya çıkar
+    }
     SetProcessDPIAware();                                       // Yüksek çözünürlüklü ekranda yazının bulanık olmasını önler
     HDC dc = GetDC(NULL);                                       // Ekranın çizim alanını alır
     g_dpi = GetDeviceCaps(dc, LOGPIXELSY);                      // Ekran ölçeğini öğrenir
@@ -577,39 +576,144 @@ static int hata(const wchar_t *ne)                              // HATA: hata me
     return 1;                                                   // Başarısız sonucu döndürür
 }
 
+static BOOL kurulum_yolu(wchar_t *kl, wchar_t *hedef)           // KURULUM YOLU: uygulamanın kurulduğu klasörü ve dosyayı bulur
+{
+    if (FAILED(SHGetFolderPathW(NULL, CSIDL_PROGRAM_FILES, NULL, 0, kl))) return FALSE;  // "Program Files" klasörünü bulur
+    lstrcatW(kl, L"\\SureSiniri");                              // Sonuna SureSiniri ekler
+    swprintf(hedef, MAX_PATH, L"%ls\\sure.exe", kl);            // Hedef dosya: SureSiniri klasöründe sure.exe
+    return TRUE;                                                // Bulundu
+}
+
+static BOOL ayni_dosya(const wchar_t *a, const wchar_t *b)      // AYNI DOSYA MI: iki exe'nin içeriğini karşılaştırır
+{
+    HANDLE x = CreateFileW(a, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);  // İlk dosyayı açar
+    HANDLE z = CreateFileW(b, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);  // İkinci dosyayı açar
+    BOOL ayni = x != INVALID_HANDLE_VALUE && z != INVALID_HANDLE_VALUE;  // İkisi de açılabildiyse karşılaştırmaya geçer
+    while (ayni) {                                              // Fark bulunana kadar okur
+        BYTE p[4096], q[4096];                                  // Okunan parçalar
+        DWORD n = 0, m = 0;                                     // Okunan bayt sayıları
+        ayni = ReadFile(x, p, sizeof p, &n, NULL) && ReadFile(z, q, sizeof q, &m, NULL) && n == m && !memcmp(p, q, n);  // Parçalar aynı mı?
+        if (!n) break;                                          // Dosya bittiyse durur
+    }
+    if (x != INVALID_HANDLE_VALUE) CloseHandle(x);              // İlk dosyayı kapatır
+    if (z != INVALID_HANDLE_VALUE) CloseHandle(z);              // İkinci dosyayı kapatır
+    return ayni;                                                // Sonucu döndürür
+}
+
+static BOOL guncel(void)                                        // GÜNCEL Mİ: kurulu sürüm bu dosyayla aynı ve çalışıyor mu bakar
+{
+    wchar_t ben[MAX_PATH], kl[MAX_PATH], hedef[MAX_PATH];       // Dosya yolları
+    SERVICE_STATUS d = { 0 };                                   // Servisin durumu
+    SC_HANDLE m = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);  // Servis yöneticisini açar
+    SC_HANDLE s = m ? OpenServiceW(m, AD, SERVICE_QUERY_STATUS) : NULL;  // Servisi bulur
+    if (s) { QueryServiceStatus(s, &d); CloseServiceHandle(s); }  // Durumunu öğrenir
+    if (m) CloseServiceHandle(m);                               // Servis yöneticisini kapatır
+    GetModuleFileNameW(NULL, ben, MAX_PATH);                    // Bu dosyanın yerini öğrenir
+    return d.dwCurrentState == SERVICE_RUNNING && kurulum_yolu(kl, hedef) && ayni_dosya(ben, hedef);  // Çalışıyor ve aynıysa günceldir
+}
+
+static void servis_ayarla(SC_HANDLE s)                          // SERVİS AYARLA: açılışta başlama ve kapanırsa yeniden başlama kuralları
+{
+    ChangeServiceConfigW(s, SERVICE_NO_CHANGE, SERVICE_AUTO_START, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, NULL);  // OTOMATİK BAŞLATMA: bilgisayar her açıldığında çalışır
+    SERVICE_DESCRIPTIONW ac = { L"Günlük bilgisayar kullanım süresini sınırlar. Kaldırmak için: sure kaldir KOD" };  // Servisin açıklama yazısı
+    ChangeServiceConfig2W(s, SERVICE_CONFIG_DESCRIPTION, &ac);  // Açıklamayı servise ekler
+    SC_ACTION e[3] = { { SC_ACTION_RESTART, 1000 }, { SC_ACTION_RESTART, 1000 }, { SC_ACTION_RESTART, 1000 } };  // Servis kapanırsa 1 saniye sonra yeniden başlatılacak (3 kural)
+    SERVICE_FAILURE_ACTIONSW f = { 86400, NULL, NULL, 3, e };   // Hata sayacı günde bir sıfırlanır (86400 saniye)
+    ChangeServiceConfig2W(s, SERVICE_CONFIG_FAILURE_ACTIONS, &f);  // Yeniden başlatma kurallarını servise ekler
+}
+
+static int guncelle(void)                                       // GÜNCELLE: kod ve sayaç kalır, sadece program yenilenir
+{
+    wchar_t ben[MAX_PATH], kl[MAX_PATH], hedef[MAX_PATH], eski[MAX_PATH + 32];  // Dosya yolları
+    HANDLE p[16], t;                                            // Kapatılacak eski kopyalar ve yetki tutamacı
+    int n = 0;                                                  // Bulunan eski kopya sayısı
+    yaz(L"\r\n  Uygulama güncelleniyor. Kodunuz ve sayacınız korunur.\r\n\r\n");  // Ne yapıldığını yazar
+    if (!kurulum_yolu(kl, hedef)) return hata(L"Klasör bulunamadı");  // Kurulum yerini bulur
+    GetModuleFileNameW(NULL, ben, MAX_PATH);                    // Bu dosyanın yerini öğrenir
+    SC_HANDLE m = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);  // Servis yöneticisini açar
+    SC_HANDLE s = m ? OpenServiceW(m, AD, SERVICE_ALL_ACCESS) : NULL;  // Servisi tam yetkiyle açar
+    if (!s) return hata(L"Servis açılamadı");                   // Açılamazsa hata verir
+    servis_ayarla(s);                                           // Açılışta başlama kurallarını yeniler
+
+    TOKEN_PRIVILEGES y = { 1 };                                 // Açılacak yetki listesi (1 tane)
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &t)) {  // Kendi yetkilerini açar
+        LookupPrivilegeValueW(NULL, SE_DEBUG_NAME, &y.Privileges[0].Luid);  // Sistem programını kapatabilme yetkisini bulur
+        y.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;      // Yetkiyi etkin olarak işaretler
+        AdjustTokenPrivileges(t, FALSE, &y, 0, NULL, NULL);     // Yetkiyi uygular
+        CloseHandle(t);                                         // Tutamacı kapatır
+    }
+    HANDLE l = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);  // Çalışan programların listesini alır
+    PROCESSENTRY32W e = { sizeof e };                           // Listedeki bir program
+    for (BOOL v = Process32FirstW(l, &e); v && n < 16; v = Process32NextW(l, &e)) {  // Listeyi dolaşır
+        wchar_t yol[MAX_PATH];                                  // Programın yolu
+        DWORD u = MAX_PATH;                                     // Yolun uzunluğu
+        if (e.th32ProcessID == GetCurrentProcessId() || lstrcmpiW(e.szExeFile, L"sure.exe")) continue;  // Kendini ve başka programları atlar
+        HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, e.th32ProcessID);  // Eski kopyayı açar
+        if (!h) continue;                                       // Açılamazsa atlar
+        if (QueryFullProcessImageNameW(h, 0, yol, &u) && !lstrcmpiW(yol, hedef)) p[n++] = h;  // Gerçekten bizim programsa listeye alır
+        else CloseHandle(h);                                    // Değilse dokunmaz
+    }
+    CloseHandle(l);                                             // Listeyi kapatır
+
+    if (lstrcmpiW(ben, hedef)) {                                // Kurulu kopyadan çalıştırılmadıysa dosyayı yeniler
+        CreateDirectoryW(kl, NULL);                             // Klasör silinmişse yeniden oluşturur
+        swprintf(eski, MAX_PATH + 32, L"%ls\\eski_%lu.exe", kl, GetTickCount());  // Eski dosya için geçici ad hazırlar
+        BOOL tasindi = MoveFileW(hedef, eski);                  // Çalışan eski dosyanın adını değiştirir
+        if (!CopyFileW(ben, hedef, FALSE)) {                    // Yeni dosyayı yerine kopyalar
+            DWORD h = GetLastError();                           // Hata kodunu saklar
+            if (tasindi) MoveFileW(eski, hedef);                // Kopyalanamadıysa eskisini geri koyar
+            SetLastError(h);                                    // Hata kodunu geri yükler
+            return hata(L"Dosya kopyalanamadı");                // Hata verip çıkar
+        }
+        if (tasindi) MoveFileExW(eski, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);  // Eskisini sonraki açılışta sildirir
+    }
+    for (int i = 0; i < n; i++) {                               // Eski kopyaları sırayla kapatır
+        TerminateProcess(p[i], 1);                              // Programı sonlandırır
+        WaitForSingleObject(p[i], 3000);                        // Kapanmasını bekler
+        CloseHandle(p[i]);                                      // Tutamacını kapatır
+    }
+    path_guncelle(kl, TRUE);                                    // "sure" komutunun PATH'te olduğundan emin olur
+    Sleep(2000);                                                // Windows'un servisi kendiliğinden başlatmasını bekler
+    if (!StartServiceW(s, 0, NULL) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING)  // Başlamadıysa kendisi başlatır
+        return hata(L"Servis başlatılamadı, bilgisayarı yeniden başlatın");  // O da olmazsa bildirir
+    CloseServiceHandle(s); CloseServiceHandle(m);               // Tutamaçları kapatır
+    yaz(L"  Güncelleme tamam. Bilgisayar her açıldığında kendiliğinden başlar.\r\n\r\n");  // Bittiğini yazar
+    return gonder(L"durum");                                    // Güncel durumu gösterir
+}
+
 static int kur(void)                                            // KUR: uygulamayı bilgisayara kurar
 {
     wchar_t ben[MAX_PATH], kl[MAX_PATH], hedef[MAX_PATH], yol[MAX_PATH + 32], k1[80], k2[80];  // Dosya yolları ve iki kez girilen kod için alanlar
-    if (kurulu()) { yaz(L"Uygulama zaten kurulu.\r\n"); return 1; }  // Zaten kuruluysa sayaç sıfırlanmasın diye çıkar
+    HKEY k;                                                     // Kayıt defteri tutamacı
+    if (kurulu()) return guncelle();                            // Zaten kuruluysa kodu sormadan sadece günceller
 
+    LONG r = reg_ac(ANAHTAR, L"D:P(A;OICI;KA;;;SY)(A;OICI;KA;;;BA)", 0, &k);  // Sadece sistem ve yöneticinin açabildiği kaydı oluşturur ya da açar
+    if (r) { SetLastError(r); return hata(L"Ayarlar açılamadı"); }  // Açılamazsa hata verir
+    BOOL kodlu = RegQueryValueExW(k, L"Kod", NULL, NULL, NULL, NULL) == 0;  // Daha önce kod belirlenmiş mi bakar
     yaz(L"\r\n  SÜRE SINIRI KURULUMU\r\n\r\n"                   // Kurulum başlığı
         L"  Hafta içi günde 3 saat, hafta sonu günde 5 saat.\r\n"  // Sınırları anlatır
-        L"  Süre bitince bilgisayar kapanır.\r\n\r\n"           // Süre bitince ne olacağını anlatır
-        L"  Sınırı kapatmak için kullanılacak bir kod belirleyin\r\n"  // Kod belirlenmesini ister
-        L"  (en az 4 karakter, boşluksuz; yazarken görünmez).\r\n\r\n");  // Kod kuralını anlatır
-    for (;;) {                                                  // Geçerli kod girilene kadar tekrarlar
-        if (!satir_oku(L"  Kod        : ", k1, 80)) return 1;   // Kodu sorar
-        if (!kod_gecerli(k1)) { yaz(L"  Kod 4-64 karakter olmalı, boşluk içermemeli.\r\n"); continue; }  // Kurala uymuyorsa tekrar sorar
-        if (!satir_oku(L"  Kod tekrar : ", k2, 80)) return 1;   // Kodu ikinci kez sorar
-        if (!lstrcmpW(k1, k2)) break;                           // İkisi aynıysa devam eder
-        yaz(L"  Kodlar aynı değil, tekrar deneyin.\r\n");       // Farklıysa uyarır ve tekrar sorar
+        L"  Süre bitince bilgisayar kapanır.\r\n\r\n");           // Süre bitince ne olacağını anlatır
+    if (kodlu) yaz(L"  Önceki kodunuz korunuyor, yeniden girmeniz gerekmez.\r\n");  // Kod varsa bir daha sormaz
+    else {                                                      // Kod yoksa bir kez belirletir
+        yaz(L"  Sınırı kapatmak için kullanılacak bir kod belirleyin\r\n"  // Kod belirlenmesini ister
+            L"  (en az 4 karakter, boşluksuz; yazarken görünmez).\r\n\r\n");  // Kod kuralını anlatır
+        for (;;) {                                              // Geçerli kod girilene kadar tekrarlar
+            if (!satir_oku(L"  Kod        : ", k1, 80)) return 1;  // Kodu sorar
+            if (!kod_gecerli(k1)) { yaz(L"  Kod 4-64 karakter olmalı, boşluk içermemeli.\r\n"); continue; }  // Kurala uymuyorsa tekrar sorar
+            if (!satir_oku(L"  Kod tekrar : ", k2, 80)) return 1;  // Kodu ikinci kez sorar
+            if (!lstrcmpW(k1, k2)) break;                       // İkisi aynıysa devam eder
+            yaz(L"  Kodlar aynı değil, tekrar deneyin.\r\n");   // Farklıysa uyarır ve tekrar sorar
+        }
+        BOOL ok = kod_kaydet(k, k1);                            // Kodun özetini kaydeder
+        SecureZeroMemory(k1, sizeof k1); SecureZeroMemory(k2, sizeof k2);  // Kodu bellekten siler
+        if (!ok) return hata(L"Kod kaydedilemedi");             // Kaydedilemediyse hata verir
     }
+    RegCloseKey(k);                                             // Kaydı kapatır
 
-    if (FAILED(SHGetFolderPathW(NULL, CSIDL_PROGRAM_FILES, NULL, 0, kl))) return hata(L"Klasör bulunamadı");  // "Program Files" klasörünü bulur
-    lstrcatW(kl, L"\\SureSiniri");                              // Sonuna SureSiniri ekler
+    if (!kurulum_yolu(kl, hedef)) return hata(L"Klasör bulunamadı");  // Kurulum yerini bulur
     CreateDirectoryW(kl, NULL);                                 // Klasörü oluşturur
-    swprintf(hedef, MAX_PATH, L"%ls\\sure.exe", kl);            // Hedef dosya: ...SureSiniri klasöründe sure.exe
     GetModuleFileNameW(NULL, ben, MAX_PATH);                    // Çalışan exe'nin yerini öğrenir
     if (lstrcmpiW(ben, hedef) && !CopyFileW(ben, hedef, FALSE)) return hata(L"Dosya kopyalanamadı");  // Exe'yi hedef klasöre kopyalar
-
-    HKEY k;                                                     // Kayıt defteri tutamacı
-    LONG r = reg_ac(ANAHTAR, L"D:P(A;OICI;KA;;;SY)(A;OICI;KA;;;BA)", 0, &k);  // Sadece sistem ve yöneticinin açabildiği kaydı oluşturur
-    if (r) { SetLastError(r); return hata(L"Ayarlar kaydedilemedi"); }  // Oluşturulamazsa hata verir
-    BOOL ok = kod_kaydet(k, k1);                                // Kodun özetini kaydeder
-    RegCloseKey(k);                                             // Kaydı kapatır
-    SecureZeroMemory(k1, sizeof k1); SecureZeroMemory(k2, sizeof k2);  // Kodu bellekten siler
-    if (!ok) return hata(L"Kod kaydedilemedi");                 // Kaydedilemediyse hata verir
-
     SC_HANDLE m = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE);  // Servis yöneticisini servis kurma izniyle açar
     if (!m) return hata(L"Servis yöneticisi açılamadı");        // Açılamazsa hata verir
     swprintf(yol, MAX_PATH + 32, L"\"%ls\" --servis", hedef);   // Servisin çalıştıracağı komut: sure.exe --servis
@@ -620,11 +724,7 @@ static int kur(void)                                            // KUR: uygulama
             yaz(L"Önceki kurulum tam silinmemiş. Bilgisayarı yeniden başlatıp tekrar kurun.\r\n");  // Yeniden başlatmayı önerir
         return hata(L"Servis kurulamadı");                      // Hata verip çıkar
     }
-    SERVICE_DESCRIPTIONW ac = { L"Günlük bilgisayar kullanım süresini sınırlar. Kaldırmak için: sure kaldir KOD" };  // Servisin açıklama yazısı
-    ChangeServiceConfig2W(s, SERVICE_CONFIG_DESCRIPTION, &ac);  // Açıklamayı servise ekler
-    SC_ACTION e[3] = { { SC_ACTION_RESTART, 1000 }, { SC_ACTION_RESTART, 1000 }, { SC_ACTION_RESTART, 1000 } };  // Servis kapanırsa 1 saniye sonra yeniden başlatılacak (3 kural)
-    SERVICE_FAILURE_ACTIONSW f = { 86400, NULL, NULL, 3, e };   // Hata sayacı günde bir sıfırlanır (86400 saniye)
-    ChangeServiceConfig2W(s, SERVICE_CONFIG_FAILURE_ACTIONS, &f);  // Yeniden başlatma kurallarını servise ekler
+    servis_ayarla(s);                                           // Açılışta ve kapanırsa yeniden başlama kurallarını ekler
     BOOL y = path_guncelle(kl, TRUE);                           // "sure" komutunu PATH'e ekler
     if (!StartServiceW(s, 0, NULL)) return hata(L"Servis başlatılamadı");  // Servisi hemen başlatır
     CloseServiceHandle(s); CloseServiceHandle(m);               // Tutamaçları kapatır
@@ -665,7 +765,7 @@ int wmain(int c, wchar_t **v)                                   // BAŞLANGIÇ: 
     }
     if (!lstrcmpW(k, L"--gosterge")) return gosterge();         // Servis gösterge olarak başlattıysa sayacı açar
 
-    if (!lstrcmpiW(k, L"kur") || (!*k && !kurulu())) {          // "kur" yazıldıysa ya da kurulu değilken çift tıklandıysa
+    if (!lstrcmpiW(k, L"kur") || (!*k && (!kurulu() || !guncel()))) {  // "kur" yazıldıysa ya da çift tıklanan dosya kurulu ve güncel değilse
         if (!yonetici()) {                                      // Yönetici izni yoksa
             wchar_t ben[MAX_PATH];                              // Kendi dosya yolu için alan
             GetModuleFileNameW(NULL, ben, MAX_PATH);            // Dosya yolunu öğrenir

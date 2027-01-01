@@ -32,6 +32,10 @@ Süre Sınırı, bilgisayarın her gün ne kadar açık kalabileceğini belirler
 |:---:|:---:|:---:|
 | ![SureSiniri.exe dosyasına çift tıklama](docs/1-cift-tikla.png) | ![Yine de çalıştır düğmesi](docs/2-uyari.png) | ![Kod belirleme ekranı](docs/3-kod.png) |
 
+### Güncelleme
+
+Yeni `SureSiniri.exe` dosyasına çift tıkla ve yönetici iznini onayla. Kod ve sayaç korunur, yeniden sorulmaz.
+
 ## Kullanım
 
 Kalan süre sol üst köşede yazar:
@@ -90,12 +94,12 @@ flowchart LR
 - Uygulama Wine üzerinde test edildi, gerçek Windows'ta henüz kapsamlı denenmedi.
 - Yönetici yetkisi olan biri uygulamayı aşabilir. Başkası için sınır koyuyorsan ona standart kullanıcı hesabı aç.
 - Bazı tam ekran oyunlarda sayaç görünmeyebilir.
-- Kod unutulursa: yönetici olarak açılan cmd'de `sc delete SureSiniri` yaz ve bilgisayarı yeniden başlat.
+- Kod unutulursa: yönetici olarak açılan cmd'de `sc delete SureSiniri` ve ardından `reg delete HKLM\SOFTWARE\SureSiniri /f` yaz, bilgisayarı yeniden başlat.
 
 <details><summary>İndirilen dosyayı doğrulama (SHA-256)</summary>
 
 ```
-2027a8665b9fe92e1d448ecdb9622abe1525b9229f5c02ffb9a90c39c1064cd9
+a344f34e51a5f40b3780e5710ae6f2af32e964c883af9dcc210f2fee2b09ad84
 ```
 
 </details>
